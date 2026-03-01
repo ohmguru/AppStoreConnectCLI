@@ -24,20 +24,6 @@ API_HOST = "https://api.appstoreconnect.apple.com"
 BASE_URL = f"{API_HOST}/v1"
 
 
-def _migrate_legacy_env():
-    """Migrate from legacy ~/.config/asc/ and .env format on first run."""
-    # Migrate old config dir (~/.config/asc -> ~/.config/appstore)
-    legacy_dir = CONFIG_DIR.parent / "asc"
-    if legacy_dir.exists() and not CONFIG_DIR.exists():
-        legacy_dir.rename(CONFIG_DIR)
-    # Migrate legacy .env to default.env
-    legacy = CONFIG_DIR / ".env"
-    default = CONFIG_DIR / "default.env"
-    if legacy.exists() and not default.exists():
-        legacy.rename(default)
-        if not ACTIVE_FILE.exists():
-            ACTIVE_FILE.write_text("default")
-
 
 def _profile_path(name: str) -> Path:
     return CONFIG_DIR / f"{name}.env"
@@ -57,7 +43,6 @@ def load_config(profile: str | None = None):
         issuer_id = os.getenv("ASC_ISSUER_ID")
         key_path = os.getenv("ASC_KEY_PATH")
     else:
-        _migrate_legacy_env()
         name = profile or _active_profile()
         env_file = _profile_path(name)
         if not env_file.exists():
@@ -256,7 +241,7 @@ def auth():
 @click.option("--profile", "profile_name", default=None, help="Profile name (default: 'default')")
 def auth_setup(profile_name):
     """Configure App Store Connect API credentials interactively."""
-    _migrate_legacy_env()
+
     name = profile_name or "default"
 
     click.echo("App Store Connect API credentials setup")
@@ -307,7 +292,7 @@ def auth_use(profile_name):
 @auth.command("list")
 def auth_list():
     """List all configured profiles."""
-    _migrate_legacy_env()
+
     profiles = sorted(p.stem for p in CONFIG_DIR.glob("*.env"))
     if not profiles:
         click.echo("No profiles configured. Run 'appstore auth setup' to get started.")
@@ -321,7 +306,7 @@ def auth_list():
 @auth.command("status")
 def auth_status():
     """Show current credential configuration."""
-    _migrate_legacy_env()
+
     has_env_vars = all(os.getenv(k) for k in ("ASC_KEY_ID", "ASC_ISSUER_ID", "ASC_KEY_PATH"))
 
     if has_env_vars:
@@ -353,7 +338,7 @@ def auth_status():
 @click.option("--profile", "profile_name", default=None, help="Profile to remove (default: active profile)")
 def auth_reset(profile_name):
     """Remove saved credentials for a profile."""
-    _migrate_legacy_env()
+
     name = profile_name or _active_profile()
     env_file = _profile_path(name)
     if not env_file.exists():
