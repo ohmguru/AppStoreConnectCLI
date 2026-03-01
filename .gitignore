@@ -1,0 +1,10 @@
+.env
+*.p8
+__pycache__/
+*.pyc
+.DS_Store
+openapi.oas.json
+*.egg-info/
+dist/
+build/
+.claude/

@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "appstore-cli"
+version = "0.1.0"
+description = "App Store Connect from the command line. Install with `pip install appstore-cli`, then run `appstore`."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+authors = [{ name = "Tarun Kundra" }]
+keywords = ["apple", "app-store-connect", "cli", "testflight", "ios"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Build Tools",
+]
+dependencies = [
+    "click",
+    "pyjwt[crypto]",
+    "requests",
+    "python-dotenv",
+]
+
+[project.urls]
+Homepage = "https://github.com/ohmguru/AppStoreConnectCLI"
+Issues = "https://github.com/ohmguru/AppStoreConnectCLI/issues"
+
+[project.scripts]
+appstore = "appstore_cli.cli:cli"
+appstore-cli = "appstore_cli.cli:cli"
+
+[tool.setuptools.package-data]
+appstore_cli = ["manifest.json"]
