@@ -14,6 +14,14 @@ import jwt
 import requests
 from dotenv import load_dotenv
 
+from appstore_cli.preflight import PreflightError, inspect_artifact
+from appstore_cli.submission import (
+    DEVICE_SCREENSHOTS,
+    SubmissionError,
+    SubmissionService,
+    diagnostic_guidance,
+)
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
@@ -151,6 +159,13 @@ class ASCClient:
         resp = self._request("GET", self._url(path), params=params)
         return self._handle_response(resp)
 
+    def get_optional(self, path: str, params: dict | None = None) -> dict | None:
+        """GET a relationship that may legitimately be absent."""
+        resp = self._request("GET", self._url(path), params=params)
+        if resp.status_code == 404:
+            return None
+        return self._handle_response(resp)
+
     def get_all(self, path: str, params: dict | None = None) -> list:
         """GET with automatic pagination. Returns all data items."""
         items = []
@@ -177,6 +192,13 @@ class ASCClient:
             kwargs["json"] = data
         resp = self._request("DELETE", self._url(path), **kwargs)
         return self._handle_response(resp)
+
+    def upload(self, method: str, url: str, headers: dict, content: bytes) -> None:
+        """Upload one asset chunk to an Apple-provided signed URL."""
+        resp = requests.request(method, url, headers=headers, data=content, timeout=120)
+        if not resp.ok:
+            click.echo(f"Asset upload failed ({resp.status_code}): {resp.text}", err=True)
+            sys.exit(1)
 
 
 # ---------------------------------------------------------------------------
@@ -352,6 +374,575 @@ def auth_reset(profile_name):
         click.echo(f"Profile '{name}' removed.")
     else:
         click.echo("Aborted.")
+
+
+# -- submission ------------------------------------------------------------
+
+
+@cli.group("submission")
+def submission():
+    """Audit, prepare, and submit an App Store version safely."""
+
+
+def _submission_service(ctx: click.Context) -> SubmissionService:
+    return SubmissionService(ASCClient(ctx.obj.get("profile")))
+
+
+def _print_submission_audit(report):
+    app = report["app"]
+    version = report["version"]
+    click.echo(f"App:        {app.get('name')} ({app.get('bundleId')})")
+    click.echo(
+        f"Version:    {version.get('versionString')} ({version.get('platform')}, "
+        f"{version.get('state')})"
+    )
+    build = report.get("build")
+    if build:
+        families = ", ".join(build.get("deviceFamilies") or []) or "unknown devices"
+        click.echo(
+            f"Build:      {build.get('number')} ({build.get('processingState')}) "
+            f"[{build.get('id')}] — {families}"
+        )
+    else:
+        click.echo("Build:      none")
+    localization = report.get("localization")
+    click.echo(
+        f"Locale:     {localization.get('locale') if localization else 'none'}"
+    )
+    if report["screenshots"]:
+        click.echo("Screenshots:")
+        for item in report["screenshots"]:
+            click.echo(
+                f"  {item['displayType']}: {item['complete']}/{item['total']} complete"
+            )
+    else:
+        click.echo("Screenshots: none")
+    draft = report.get("reviewSubmission")
+    if draft:
+        contains = "version added" if draft["containsVersion"] else "version not added"
+        click.echo(
+            f"Review:     draft {draft['id']} ({draft['itemCount']} items; {contains})"
+        )
+    else:
+        click.echo("Review:     no draft submission")
+
+    if report["blockers"]:
+        click.echo("\nBLOCKED")
+        for blocker in report["blockers"]:
+            click.echo(f"  - {blocker}")
+    else:
+        click.echo("\nREADY — local preflight passed")
+    for warning in report["warnings"]:
+        click.echo(f"Warning: {warning}")
+    click.echo(f"\nNote: {report['note']}")
+
+
+def _run_submission_action(action):
+    try:
+        return action()
+    except SubmissionError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@submission.command("preflight")
+@click.argument(
+    "artifact",
+    type=click.Path(exists=True, path_type=Path),
+)
+@click.option(
+    "--mac-availability",
+    type=click.Choice(["designed", "disabled", "native"], case_sensitive=False),
+    default="designed",
+    show_default=True,
+    help="Whether the iOS app is offered on Apple-silicon Macs",
+)
+@click.option(
+    "--app-id",
+    default=None,
+    help="Also compare the archive with this App Store app and registered capabilities",
+)
+@click.option(
+    "--platform",
+    default="IOS",
+    show_default=True,
+    help="App Store platform used with --app-id",
+)
+@click.pass_context
+def submission_preflight(ctx, artifact, mac_availability, app_id, platform):
+    """Inspect an exact .xcarchive, .app, or .ipa before upload."""
+    try:
+        report = inspect_artifact(artifact, mac_availability.lower())
+    except PreflightError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if app_id:
+        registration = _run_submission_action(
+            lambda: _submission_service(ctx).registration_audit(
+                app_id,
+                report["app"]["bundleId"],
+                report["signedEntitlements"],
+                report["app"].get("version"),
+                report["app"].get("build"),
+                platform.upper(),
+            )
+        )
+        report["registration"] = registration
+        for blocker in registration["blockers"]:
+            report["issues"].append(
+                {
+                    "severity": "error",
+                    "code": "PREFLIGHT-REGISTERED-CAPABILITY",
+                    "bundle": report["app"]["bundleId"],
+                    "message": blocker,
+                    "evidence": registration["missingCapabilities"],
+                    "fix": "Correct the App ID/capabilities or archive the intended target.",
+                }
+            )
+        for warning in registration["warnings"]:
+            report["issues"].append(
+                {
+                    "severity": "warning",
+                    "code": "PREFLIGHT-STALE-REGISTERED-CAPABILITY",
+                    "bundle": report["app"]["bundleId"],
+                    "message": warning,
+                    "evidence": registration["staleCapabilities"],
+                    "fix": "Disable stale capabilities for the registered Bundle ID when safe.",
+                }
+            )
+        report["summary"]["errors"] = sum(
+            issue["severity"] == "error" for issue in report["issues"]
+        )
+        report["summary"]["warnings"] = sum(
+            issue["severity"] == "warning" for issue in report["issues"]
+        )
+        report["ready"] = report["summary"]["errors"] == 0
+
+    def formatter(value):
+        app = value["app"]
+        click.echo(
+            f"App:       {app.get('name') or 'unknown'} ({app['bundleId']})"
+        )
+        click.echo(
+            f"Version:   {app.get('version') or 'unknown'} "
+            f"({app.get('build') or 'unknown'})"
+        )
+        click.echo(
+            "Devices:   " + (", ".join(app["deviceFamilies"]) or "not declared")
+        )
+        click.echo(f"Artifact:  {value['artifact']['type']} — {value['artifact']['path']}")
+        click.echo(f"Binaries:  {len(value['scannedBinaries'])} Mach-O files inspected")
+        click.echo(f"Bundles:   1 app + {len(value.get('embeddedBundles', []))} extensions")
+        registration = value.get("registration")
+        if registration:
+            click.echo(
+                f"App ID:     {registration['appId']} — "
+                f"{len(registration['enabledCapabilities'])} registered capabilities"
+            )
+        for warning in value["warnings"]:
+            click.echo(f"Warning:   {warning}")
+        if value["issues"]:
+            click.echo("\nFindings:")
+            for issue in value["issues"]:
+                click.echo(
+                    f"  [{issue['severity'].upper()}] {issue['code']}: {issue['message']}"
+                )
+                if issue["evidence"]:
+                    click.echo(f"    Evidence: {', '.join(issue['evidence'])}")
+                click.echo(f"    Fix: {issue['fix']}")
+        if value["ready"]:
+            click.echo("\nREADY — offline artifact preflight passed")
+        else:
+            click.echo(
+                f"\nBLOCKED — {value['summary']['errors']} error(s), "
+                f"{value['summary']['warnings']} warning(s)"
+            )
+        click.echo(f"\nNote: {value['note']}")
+
+    output(ctx, report, formatter)
+    if not report["ready"]:
+        ctx.exit(1)
+
+
+@submission.command("audit")
+@click.argument("app_id")
+@click.option("--platform", default="IOS", show_default=True)
+@click.option("--version-id", default=None, help="Editable App Store version ID")
+@click.option(
+    "--devices",
+    type=click.Choice(
+        ["auto", "universal", "iphone", "ipad", "mac", "tvos", "visionos"],
+        case_sensitive=False,
+    ),
+    default="auto",
+    show_default=True,
+    help="Screenshot device families the binary supports",
+)
+@click.pass_context
+def submission_audit(ctx, app_id, platform, version_id, devices):
+    """Read-only preflight for the editable App Store version."""
+    report = _run_submission_action(
+        lambda: _submission_service(ctx).audit(
+            app_id, platform.upper(), version_id, devices.lower()
+        )
+    )
+    output(ctx, report, _print_submission_audit)
+    if report["blockers"]:
+        ctx.exit(1)
+
+
+@submission.command("issues")
+@click.argument("app_id")
+@click.option("--platform", default="IOS", show_default=True)
+@click.option("--build", "build_number", default=None, help="Limit to one build number")
+@click.option(
+    "--history",
+    default=10,
+    type=click.IntRange(1, 200),
+    show_default=True,
+    help="Number of recent upload records to analyze",
+)
+@click.pass_context
+def submission_issues(ctx, app_id, platform, build_number, history):
+    """Show historical upload diagnostics, fixes, and App Review states."""
+    report = _run_submission_action(
+        lambda: _submission_service(ctx).issue_report(
+            app_id, platform.upper(), build_number, history
+        )
+    )
+
+    def formatter(value):
+        click.echo(
+            f"App: {value['app'].get('name')} ({value['app'].get('bundleId')}) — "
+            f"{value['platform']}"
+        )
+        upload_rows = []
+        for upload in value["uploads"]:
+            counts = {"error": 0, "warning": 0, "info": 0}
+            for diagnostic in upload["diagnostics"]:
+                counts[diagnostic["severity"]] = counts.get(diagnostic["severity"], 0) + 1
+            upload_rows.append(
+                [
+                    upload.get("version") or "",
+                    upload.get("build") or "",
+                    upload.get("state") or "",
+                    str(counts["error"]),
+                    str(counts["warning"]),
+                    upload.get("createdDate") or "",
+                ]
+            )
+        click.echo("\nBuild uploads:")
+        print_table(
+            ["VERSION", "BUILD", "STATE", "ERRORS", "WARNINGS", "CREATED"],
+            upload_rows,
+        )
+        if value["groupedIssues"]:
+            click.echo("\nDiagnostics and prevention guidance:")
+            for issue in value["groupedIssues"]:
+                builds = ", ".join(str(build) for build in issue["builds"])
+                severities = ", ".join(issue["severities"])
+                click.echo(
+                    f"\n[{issue.get('code') or 'NO_CODE'}] {issue['status']} "
+                    f"({severities}; builds {builds})"
+                )
+                click.echo(f"  {issue['description']}")
+                click.echo(f"  Guidance: {issue['guidance']['summary']}")
+                for step in issue["guidance"]["steps"]:
+                    click.echo(f"    - {step}")
+        else:
+            click.echo("\nNo upload diagnostics found in the selected history.")
+
+        review_rows = [
+            [
+                submission.get("id") or "",
+                submission.get("state") or "",
+                submission.get("submittedDate") or "",
+                ", ".join(item.get("state") or "" for item in submission["items"]),
+            ]
+            for submission in value["reviewSubmissions"]
+        ]
+        click.echo("\nApp Review submissions:")
+        print_table(["ID", "STATE", "SUBMITTED", "ITEM STATES"], review_rows)
+        for limitation in value["apiLimitations"]:
+            click.echo(f"\nNote: {limitation}")
+
+    output(ctx, report, formatter)
+    if any(
+        issue["status"] == "active_on_latest_processed"
+        for issue in report["groupedIssues"]
+    ):
+        ctx.exit(1)
+
+
+@submission.command("explain-code")
+@click.argument("code")
+@click.option(
+    "--description",
+    default="",
+    help="Optional full diagnostic text for more specific guidance",
+)
+@click.pass_context
+def submission_explain_code(ctx, code, description):
+    """Explain an ITMS code copied from an Apple delivery email."""
+    guidance = diagnostic_guidance(code, description)
+    result = {"code": code.upper(), "description": description, "guidance": guidance}
+
+    def formatter(value):
+        click.echo(f"{value['code']}: {value['guidance']['summary']}")
+        click.echo(f"Category: {value['guidance']['category']}")
+        click.echo("Prevention and fix steps:")
+        for step in value["guidance"]["steps"]:
+            click.echo(f"  - {step}")
+
+    output(ctx, result, formatter)
+
+
+@submission.group("localizations")
+def submission_localizations():
+    """Audit, export, and apply international App Store metadata."""
+
+
+@submission_localizations.command("audit")
+@click.argument("app_id")
+@click.option("--platform", default="IOS", show_default=True)
+@click.option("--version-id", default=None, help="Editable App Store version ID")
+@click.pass_context
+def submission_localizations_audit(ctx, app_id, platform, version_id):
+    """Read-only completeness report for every configured locale."""
+    report = _run_submission_action(
+        lambda: _submission_service(ctx).localization_audit(
+            app_id, platform.upper(), version_id
+        )
+    )
+
+    def formatter(value):
+        click.echo(
+            f"App: {value['app'].get('name')} — version "
+            f"{value['version'].get('versionString')} ({value['version'].get('platform')})"
+        )
+        rows = []
+        for item in value["locales"]:
+            rows.append(
+                [
+                    item["locale"],
+                    "yes" if item["primary"] else "",
+                    "complete" if item["complete"] else "incomplete",
+                    ", ".join(item["missing"]),
+                ]
+            )
+        print_table(["LOCALE", "PRIMARY", "STATUS", "MISSING"], rows)
+        usage_rows = []
+        for item in value["locales"]:
+            for field in item.get("usage", []):
+                usage_rows.append(
+                    [
+                        item["locale"],
+                        field["field"],
+                        str(field["used"]),
+                        str(field["maximum"]),
+                        str(field["remaining"]),
+                        field["unit"],
+                    ]
+                )
+        if usage_rows:
+            click.echo("\nField usage:")
+            print_table(
+                ["LOCALE", "FIELD", "USED", "MAX", "REMAINING", "UNIT"],
+                usage_rows,
+            )
+        if value["issues"]:
+            click.echo("\nLocalization issues:")
+            for issue in value["issues"]:
+                click.echo(f"  - {issue}")
+        else:
+            click.echo("\nAll configured locales contain the required release metadata.")
+        if value.get("warnings"):
+            click.echo("\nWarnings:")
+            for warning in value["warnings"]:
+                click.echo(f"  - {warning}")
+
+    output(ctx, report, formatter)
+    if report["issues"]:
+        ctx.exit(1)
+
+
+@submission_localizations.command("export")
+@click.argument("app_id")
+@click.option("--platform", default="IOS", show_default=True)
+@click.option("--version-id", default=None, help="Editable App Store version ID")
+@click.option("--output", "output_path", type=click.Path(path_type=Path))
+@click.option("--force", is_flag=True, help="Overwrite an existing output file")
+@click.pass_context
+def submission_localizations_export(
+    ctx, app_id, platform, version_id, output_path, force
+):
+    """Export portable app-info and version metadata as JSON."""
+    manifest = _run_submission_action(
+        lambda: _submission_service(ctx).localization_manifest(
+            app_id, platform.upper(), version_id
+        )
+    )
+    rendered = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
+    if output_path:
+        if output_path.exists() and not force:
+            raise click.UsageError(f"{output_path} exists; pass --force to overwrite it.")
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(rendered, encoding="utf-8")
+        click.echo(f"Exported {len(manifest['localizations'])} locales to {output_path}.")
+    else:
+        click.echo(rendered, nl=False)
+
+
+@submission_localizations.command("apply")
+@click.argument("app_id")
+@click.argument("manifest_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--platform", default="IOS", show_default=True)
+@click.option("--version-id", default=None, help="Editable App Store version ID")
+@click.option("--confirm", is_flag=True, help="Confirm localized metadata changes")
+@click.pass_context
+def submission_localizations_apply(
+    ctx, app_id, manifest_path, platform, version_id, confirm
+):
+    """Create or update locales from an exported JSON manifest."""
+    if not confirm:
+        raise click.UsageError("Pass --confirm to apply localized metadata.")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise click.ClickException(f"Could not read localization manifest: {exc}") from exc
+    result = _run_submission_action(
+        lambda: _submission_service(ctx).apply_localization_manifest(
+            app_id, manifest, platform.upper(), version_id
+        )
+    )
+
+    def formatter(value):
+        if not value["actions"]:
+            click.echo("No localization changes were requested.")
+            return
+        click.echo("Applied localization changes:")
+        for action in value["actions"]:
+            click.echo(f"  - {action}")
+        for warning in value.get("warnings", []):
+            click.echo(f"Warning: {warning}")
+
+    output(
+        ctx,
+        result,
+        formatter,
+    )
+
+
+@submission.command("attach-build")
+@click.argument("app_id")
+@click.argument("build_id")
+@click.option("--platform", default="IOS", show_default=True)
+@click.option("--version-id", default=None, help="Editable App Store version ID")
+@click.option("--confirm", is_flag=True, help="Confirm this App Store Connect change")
+@click.pass_context
+def submission_attach_build(ctx, app_id, build_id, platform, version_id, confirm):
+    """Attach a build after resolving the editable version for APP_ID."""
+    if not confirm:
+        raise click.UsageError("Pass --confirm to attach the build.")
+    result = _run_submission_action(
+        lambda: _submission_service(ctx).attach_build(
+            app_id, build_id, platform.upper(), version_id
+        )
+    )
+    output(
+        ctx,
+        result,
+        lambda value: click.echo(
+            f"Attached build {value['buildId']} to version {value['versionId']}."
+        ),
+    )
+
+
+@submission.command("upload-screenshot")
+@click.argument("app_id")
+@click.argument("file_path", type=click.Path(path_type=Path))
+@click.option(
+    "--display-type",
+    required=True,
+    type=click.Choice(
+        sorted(set().union(*(item[0] for item in DEVICE_SCREENSHOTS.values())))
+    ),
+    help="App Store screenshot display type",
+)
+@click.option("--locale", default=None, help="Localization, for example en-US")
+@click.option("--platform", default="IOS", show_default=True)
+@click.option("--version-id", default=None, help="Editable App Store version ID")
+@click.option(
+    "--wait-seconds", default=60, type=click.IntRange(0, 300), show_default=True
+)
+@click.option("--confirm", is_flag=True, help="Confirm upload and resource creation")
+@click.pass_context
+def submission_upload_screenshot(
+    ctx,
+    app_id,
+    file_path,
+    display_type,
+    locale,
+    platform,
+    version_id,
+    wait_seconds,
+    confirm,
+):
+    """Create the correct screenshot set and upload FILE_PATH."""
+    if not confirm:
+        raise click.UsageError("Pass --confirm to upload the screenshot.")
+    result = _run_submission_action(
+        lambda: _submission_service(ctx).upload_screenshot(
+            app_id,
+            file_path,
+            display_type,
+            locale,
+            platform.upper(),
+            version_id,
+            wait_seconds,
+        )
+    )
+    output(
+        ctx,
+        result,
+        lambda value: click.echo(
+            f"Uploaded {value['fileName']} for {value['locale']} "
+            f"({value['displayType']}); state: "
+            f"{(value.get('deliveryState') or {}).get('state', 'PROCESSING')}"
+        ),
+    )
+
+
+@submission.command("submit")
+@click.argument("app_id")
+@click.option("--platform", default="IOS", show_default=True)
+@click.option("--version-id", default=None, help="Editable App Store version ID")
+@click.option(
+    "--devices",
+    type=click.Choice(
+        ["auto", "universal", "iphone", "ipad", "mac", "tvos", "visionos"],
+        case_sensitive=False,
+    ),
+    default="auto",
+    show_default=True,
+)
+@click.option("--confirm", is_flag=True, help="Confirm submission to App Review")
+@click.pass_context
+def submission_submit(ctx, app_id, platform, version_id, devices, confirm):
+    """Preflight, add the version to a draft, and submit it for review."""
+    if not confirm:
+        raise click.UsageError("Pass --confirm to submit this version to App Review.")
+    result = _run_submission_action(
+        lambda: _submission_service(ctx).submit(
+            app_id, platform.upper(), version_id, devices.lower()
+        )
+    )
+    output(
+        ctx,
+        result,
+        lambda value: click.echo(
+            f"Submitted version {value['versionId']} in review submission "
+            f"{value['submissionId']} (state: {value.get('state') or 'submitted'})."
+        ),
+    )
 
 
 
