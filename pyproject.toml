@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "appstore-cli"
-version = "0.1.1"
+version = "0.2.0"
 description = "App Store Connect from the command line. Install with `pip install appstore-cli`, then run `appstore`."
 readme = "README.md"
 license = "MIT"
@@ -29,6 +29,7 @@ dependencies = [
     "pyjwt[crypto]",
     "requests",
     "python-dotenv",
+    "urllib3<2; python_version < '3.10'",
 ]
 
 [project.urls]

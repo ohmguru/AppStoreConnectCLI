@@ -154,6 +154,176 @@ appstore review-submissions create --platform IOS --app-id APP_ID
 appstore review-submissions get SUBMISSION_ID
 ```
 
+### Guided submission workflow
+
+Use the high-level `submission` commands when you want the CLI to resolve the editable
+version and explain blockers instead of manually traversing App Store Connect resources.
+The audit is read-only and exits with status 1 when blockers are found, making it useful in
+release scripts and CI:
+
+```bash
+appstore submission audit APP_ID
+```
+
+It checks the attached build, primary localization, screenshot delivery, and current draft
+review submission. By default it uses Apple's processed build-bundle and per-device size
+metadata to determine whether an iOS build supports iPhone, iPad, or both. macOS, tvOS, and
+visionOS versions automatically use their platform-specific screenshot families. You can
+override detection when diagnosing older builds:
+
+```bash
+appstore submission audit APP_ID --devices iphone
+```
+
+For another Apple platform, select the editable version by platform:
+
+```bash
+appstore submission audit APP_ID --platform MAC_OS
+appstore submission audit APP_ID --platform TV_OS
+appstore submission audit APP_ID --platform VISION_OS
+```
+
+Fix the most common blockers without looking up localization or screenshot-set IDs:
+
+```bash
+appstore submission attach-build APP_ID BUILD_ID --confirm
+
+appstore submission upload-screenshot APP_ID ./ipad-13-inch.png \
+  --locale en-US \
+  --display-type APP_IPAD_PRO_3GEN_129 \
+  --confirm
+```
+
+Audit again, then explicitly submit. `submit` refuses to mutate App Store Connect when its
+local preflight has blockers; Apple still performs the authoritative server-side validation.
+
+```bash
+appstore submission audit APP_ID
+appstore submission submit APP_ID --confirm
+```
+
+#### Build and submission diagnostics
+
+Before uploading, inspect the exact signed artifact that Apple will analyze. This command is
+offline, requires no App Store Connect credentials, and exits with status 1 when it finds an
+artifact-level blocker:
+
+```bash
+appstore submission preflight ./MyApp.xcarchive
+appstore submission preflight ./MyApp.ipa
+appstore submission preflight ./MyApp.app
+appstore --json submission preflight ./MyApp.xcarchive > preflight.json
+```
+
+It reads the archived `Info.plist`, signed entitlements, device families, and Mach-O binaries.
+Current checks catch missing privacy purpose strings (ITMS-90683), a Push to Talk background
+mode without its entitlement (ITMS-90917), stale Push to Talk capability state, and
+PushToTalk framework/PT symbols that can fail Apple-silicon Mac compatibility (ITMS-90863).
+It also validates strict code signatures, App Store distribution profiles, profile expiration,
+signed entitlements against the profile allowlist, production APNs, bundle IDs, versions,
+executables, device architectures, extension identity/version consistency, URL schemes,
+privacy-manifest structure, required-reason API declarations, and capability-to-purpose-string
+consistency. It reports whether the binary declares iPhone and/or iPad support so screenshot
+requirements can be caught before submission.
+
+Optionally compare the archived target and its signed capabilities with the actual registered
+App ID. This is read-only but requires configured App Store Connect credentials:
+
+```bash
+appstore submission preflight ./MyApp.xcarchive --app-id APP_ID
+```
+
+This detects accidentally checking a Staging archive against the production app, and catches
+signed capabilities that are not enabled for the registered Bundle ID. It also verifies that
+the marketing version has a corresponding App Store version record, rejects build numbers
+already present in App Store Connect, and warns about sensitive stale registered capabilities
+such as Push to Talk.
+
+The default assumes the iOS app is offered as “Designed for iPhone/iPad” on Apple-silicon
+Macs. If that storefront availability is explicitly disabled in App Store Connect, say so;
+the CLI still reports residual unsupported symbols as a warning:
+
+```bash
+appstore submission preflight ./MyApp.xcarchive --mac-availability disabled
+```
+
+Run this after creating a clean Release archive and before upload. Apple's server-side
+validation remains authoritative, so this complements rather than replaces Xcode/Transporter
+validation.
+
+#### Historical build and submission diagnostics
+
+Apple retains structured errors, warnings, and informational messages for build uploads.
+Analyze recent uploads, group repeated diagnostics across build numbers, and see whether each
+issue remains on the newest processed upload:
+
+```bash
+appstore submission issues APP_ID
+appstore submission issues APP_ID --build 39
+appstore --json submission issues APP_ID --history 25 > appstore-issues.json
+```
+
+For a code that appears only in an Apple delivery email, request offline guidance without
+storing the email or requiring App Store credentials:
+
+```bash
+appstore submission explain-code ITMS-90863
+appstore submission explain-code ITMS-90683 \
+  --description "Missing NSSpeechRecognitionUsageDescription purpose string"
+```
+
+The report includes prevention guidance for common privacy-purpose-string, entitlement,
+privacy-manifest, and binary-validation failures. Pending or abandoned `AWAITING_UPLOAD`
+records remain visible but do not make problems on the latest completed upload look resolved.
+The JSON report is designed to be pasted into a coding-agent session with any related Apple
+email.
+
+App Store Connect exposes submission and item states through the API, but not the full human
+reviewer conversation, Resolution Center message thread, or necessarily every warning included
+in a delivery email. For human review rejections, paste the Apple email together with the CLI
+JSON report; the CLI intentionally does not store email.
+
+All mutating guided commands require `--confirm`. Use global `--json` for automation:
+
+```bash
+appstore --json submission audit APP_ID
+```
+
+#### International metadata
+
+The guided workflow manages both localization scopes Apple uses during release:
+
+- app information: localized name, subtitle, and privacy URLs/text;
+- version information: description, keywords, promotional text, URLs, and What's New.
+
+Audit every configured locale, export a portable UTF-8 JSON manifest, edit or translate it,
+then apply it explicitly:
+
+```bash
+appstore submission localizations audit APP_ID
+appstore submission localizations export APP_ID --output appstore-localizations.json
+appstore submission localizations apply APP_ID appstore-localizations.json --confirm
+```
+
+The apply command validates the complete file before making its first API request, upserts
+listed locales, and never deletes unlisted locales. The same manifest shape can be reused for
+future versions or another app after adjusting its localized content.
+
+The audit and apply commands enforce Apple's documented content limits before upload:
+
+| Field | Limit |
+|---|---:|
+| App name | 2–30 characters |
+| Subtitle | 30 characters |
+| Promotional text | 170 characters |
+| Description | 4,000 characters |
+| Keywords | 100 UTF-8 bytes total |
+| What's New | 4,000 characters |
+
+They also validate required fields, HTTP(S) URLs, and warn about comma-separated keywords
+with two characters or fewer. URL fields have no Apple-published character maximum, so the
+CLI validates their format and leaves final acceptance to App Store Connect.
+
 ### More resources
 
 There are 198 resource groups in total. Run `appstore --help` to see them all, or `appstore <resource> --help` for available subcommands.
